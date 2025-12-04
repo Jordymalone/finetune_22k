@@ -1,0 +1,1 @@
+from .indo import get_syllable

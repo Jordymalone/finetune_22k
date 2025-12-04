@@ -52,7 +52,7 @@ def save_checkpoint(model, optimizer, learning_rate, iteration, checkpoint_path)
     state_dict = model.state_dict()
   torch.save({'model': state_dict,
               'iteration': iteration,
-              'optimizer': optimizer.state_dict(),
+              'optimizer': optimizer.state_dict() if optimizer is not None else None,
               'learning_rate': learning_rate}, checkpoint_path)
 
 
@@ -68,7 +68,10 @@ def summarize(writer, global_step, scalars={}, histograms={}, images={}, audios=
 
 
 def latest_checkpoint_path(dir_path, regex="G_*.pth"):
+  print(dir_path)
+  print(os.listdir(dir_path))
   f_list = glob.glob(os.path.join(dir_path, regex))
+  print(f_list)
   f_list.sort(key=lambda f: int("".join(filter(str.isdigit, f))))
   x = f_list[-1]
   print(x)
@@ -148,6 +151,9 @@ def get_hparams(init=True):
   parser.add_argument('-m', '--model', type=str, required=True,
                       help='Model name')
   
+  parser.add_argument('-n', '--max_epochs', type=int, default=50,
+                      help='finetune epochs')
+  
   args = parser.parse_args()
   model_dir = os.path.join("./logs", args.model)
 
@@ -168,6 +174,7 @@ def get_hparams(init=True):
   
   hparams = HParams(**config)
   hparams.model_dir = model_dir
+  hparams.max_epochs = args.max_epochs
   return hparams
 
 

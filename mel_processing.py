@@ -62,10 +62,9 @@ def spectrogram_torch(y, n_fft, sampling_rate, hop_size, win_size, center=False)
 
     y = torch.nn.functional.pad(y.unsqueeze(1), (int((n_fft-hop_size)/2), int((n_fft-hop_size)/2)), mode='reflect')
     y = y.squeeze(1)
-
     spec = torch.stft(y, n_fft, hop_length=hop_size, win_length=win_size, window=hann_window[wnsize_dtype_device],
-                      center=center, pad_mode='reflect', normalized=False, onesided=True)
-
+                      center=center, pad_mode='reflect', normalized=False, onesided=True, return_complex=True)
+    spec = torch.view_as_real(spec)
     spec = torch.sqrt(spec.pow(2).sum(-1) + 1e-6)
     return spec
 
@@ -77,8 +76,11 @@ def spec_to_mel_torch(spec, n_fft, num_mels, sampling_rate, fmin, fmax):
     if fmax_dtype_device not in mel_basis:
         mel = librosa_mel_fn(sampling_rate, n_fft, num_mels, fmin, fmax)
         mel_basis[fmax_dtype_device] = torch.from_numpy(mel).to(dtype=spec.dtype, device=spec.device)
+    # print(f'80: {mel_basis[fmax_dtype_device].shape}, {spec.shape}')
     spec = torch.matmul(mel_basis[fmax_dtype_device], spec)
+    # print(f'82 spec shape is {spec.shape}')
     spec = spectral_normalize_torch(spec)
+    # print(f'84 spec shape is {spec.shape}')
     return spec
 
 
@@ -100,13 +102,15 @@ def mel_spectrogram_torch(y, n_fft, num_mels, sampling_rate, hop_size, win_size,
 
     y = torch.nn.functional.pad(y.unsqueeze(1), (int((n_fft-hop_size)/2), int((n_fft-hop_size)/2)), mode='reflect')
     y = y.squeeze(1)
-
     spec = torch.stft(y, n_fft, hop_length=hop_size, win_length=win_size, window=hann_window[wnsize_dtype_device],
-                      center=center, pad_mode='reflect', normalized=False, onesided=True)
-
+                      center=center, pad_mode='reflect', normalized=False, onesided=True, return_complex=True)
+    spec = torch.view_as_real(spec)
+    # print(f'109 spec shape is {spec.shape}')
     spec = torch.sqrt(spec.pow(2).sum(-1) + 1e-6)
-
+    # print(f'111 spec shape is {spec.shape}')
     spec = torch.matmul(mel_basis[fmax_dtype_device], spec)
+    # print(f'113 spec shape is {spec.shape}')
     spec = spectral_normalize_torch(spec)
+    # print(f'115 spec shape is {spec.shape}')
 
     return spec

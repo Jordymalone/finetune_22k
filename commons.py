@@ -45,7 +45,7 @@ def rand_gumbel_like(x):
   return g
 
 
-def slice_segments(x, ids_str, segment_size=4):
+def slice_segments(x, ids_str, segment_size):
   ret = torch.zeros_like(x[:, :, :segment_size])
   for i in range(x.size(0)):
     idx_str = ids_str[i]

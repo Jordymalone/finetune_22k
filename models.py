@@ -231,7 +231,7 @@ class PosteriorEncoder(nn.Module):
     self.enc = modules.WN(hidden_channels, kernel_size, dilation_rate, n_layers, gin_channels=gin_channels)
     self.proj = nn.Conv1d(hidden_channels, out_channels * 2, 1)
 
-  def forward(self, x, x_lengths, g=None):
+  def forward(self, x, x_lengths, g=None): 
     x_mask = torch.unsqueeze(commons.sequence_mask(x_lengths, x.size(2)), 1).to(x.dtype)
     x = self.pre(x) * x_mask
     x = self.enc(x, x_mask, g=g)
@@ -532,3 +532,42 @@ class SynthesizerTrn(nn.Module):
     o_hat = self.dec(z_hat * y_mask, g=g_tgt)
     return o_hat, y_mask, (z, z_p, z_hat)
 
+
+if __name__ == "__main__":
+  syn = SynthesizerTrn(
+    n_vocab = 100,
+    spec_channels = 80,
+    segment_size = 1000,
+    inter_channels = 256,
+    hidden_channels = 256,
+    filter_channels = 256,
+    n_heads = 4,
+    n_layers = 4,
+    kernel_size = 3,
+    p_dropout = 0.1,
+    resblock = '1',
+    resblock_kernel_sizes = [3, 7, 11],
+    resblock_dilation_sizes = [[1,3,5], [1,3,5], [1,3,5]],
+    upsample_rates = [4, 4, 4, 4],
+    upsample_initial_channel = 256,
+    upsample_kernel_sizes = [7, 5, 5, 5],
+    n_speakers = 10,
+    gin_channels = 128,
+    use_sdp = True
+  )
+
+  # for name, param in syn.named_parameters():
+  #   print(name)
+
+  for name, module in syn.named_children():
+    print(f"Child module '{name}' class name:", type(module).__name__)
+
+  # for name, param in syn.named_parameters():
+  #   if 'enc_p' in name or 'dp' in name:
+  #     param.requires_grad = False
+  #   else:
+  #     param.requires_grad = True
+
+  # for name, param in syn.named_parameters():
+  #   print(name, param.requires_grad)
+    
