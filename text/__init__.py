@@ -1,6 +1,7 @@
 """ from https://github.com/keithito/tacotron """
 from text import cleaners
-from text.symbols import symbols, base_offset
+from text.symbols import symbols
+from text.symbols import _sym, base_offset, sym_offset
 
 
 # Mappings from symbol to numeric ID and vice versa:
@@ -17,7 +18,8 @@ def text_to_sequence(text, cleaner_names, langauge):
       List of integers corresponding to the symbols in the text
   '''
   sequence = []
-  for char in text:
+  clean_text = _clean_text(text, cleaner_names)
+  for char in clean_text:
     if char == '':
       continue
     symbol_id = symbols.index(char)
@@ -33,14 +35,25 @@ def cleaned_text_to_sequence(cleaned_text, language):
       List of integers corresponding to the symbols in the text
   '''
   sequence = []
-  for char in cleaned_text:
-    if char == '':
-      raise Exception('Found empty string!')
-    symbols_id = symbols.index(char) + language * base_offset
-    sequence.append(symbols_id)
+  # 移除多餘的空白
+  cleaned_text = cleaned_text.strip().replace("  ", " ")
   
-  # for x, y in zip(sequence, cleaned_text):
-    # print(f'{x} -> {y}')
+  # [關鍵修正] 
+  # 不管 language 傳入的是什麼 (0, 1, 'TW' 等)，一律強制使用空白切割 (split)
+  # 這能確保程式將 "dl0" 視為一個音素，而不是拆成 'd', 'l', '0'
+  for ph in cleaned_text.split(' '):
+    ph = ph.strip()
+    if ph == "":
+        continue
+    try:
+      sequence.append(_symbol_to_id[ph])
+    except KeyError:
+      # 印出錯誤訊息以利除錯
+      print(f"[Error] Symbol not found: '{ph}' in text: '{cleaned_text}'")
+      # 為了不讓訓練直接崩潰，這裡可以選擇拋出更明確的錯誤，或是 (危險地) 跳過
+      # 建議拋出錯誤，因為資料缺字會嚴重影響模型
+      raise Exception(f"Phoneme '{ph}' not found in symbols table!")
+  
   return sequence
 
 

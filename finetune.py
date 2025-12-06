@@ -14,6 +14,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.cuda.amp import autocast, GradScaler
 from tqdm import tqdm
 import time
+import torch.nn.init as init # [新增] 用於初始化歸零
 
 import librosa
 import logging
@@ -22,6 +23,7 @@ logging.getLogger('numba').setLevel(logging.WARNING)
 
 import commons
 import utils
+from text.symbols import symbols
 from data_utils import (
   TextAudioSpeakerLoader,
   TextAudioSpeakerCollate,
@@ -86,7 +88,8 @@ def get_symbols():
 
 def run(rank, n_gpus, hps):
   global global_step
-  symbols = get_symbols()
+  # symbols 變數直接使用 import 進來的
+  
   if rank == 0:
     logger = utils.get_logger(hps.model_dir)
     logger.info(hps)
@@ -94,7 +97,6 @@ def run(rank, n_gpus, hps):
     writer = SummaryWriter(log_dir=hps.model_dir)
     writer_eval = SummaryWriter(log_dir=os.path.join(hps.model_dir, "eval"))
 
-  # Use gloo backend on Windows for Pytorch
   dist.init_process_group(backend=  'gloo' if os.name == 'nt' else 'nccl', init_method='env://', world_size=n_gpus, rank=rank)
   torch.manual_seed(hps.train.seed)
   torch.cuda.set_device(rank)
@@ -124,20 +126,6 @@ def run(rank, n_gpus, hps):
       n_speakers=hps.data.n_speakers,
       **hps.model).cuda(rank)
   
-  # freeze encoder and duration predictor
-  # enc_p: cant be frozen, leads to bad performance
-  
-  for name, param in net_g.named_parameters():
-    # if 'enc_q' in name or 'emb_g' in name:
-    if 'enc_q' in name:
-      param.requires_grad = False
-    else:
-      param.requires_grad = True
-  
-  for name, param in net_g.named_parameters():
-    if not param.requires_grad:
-      print(name)
-
   net_d = MultiPeriodDiscriminator(hps.model.use_spectral_norm).cuda(rank)
 
   optim_g = torch.optim.AdamW(
@@ -151,38 +139,96 @@ def run(rank, n_gpus, hps):
       betas=hps.train.betas,
       eps=hps.train.eps)
   
-  # load existing model
-  # _, _, _, epoch_str = utils.load_checkpoint(utils.latest_checkpoint_path(hps.model_dir, "G_*.pth"), net_g, optim_g)
-  # _, _, _, epoch_str = utils.load_checkpoint(utils.latest_checkpoint_path(hps.model_dir, "D_*.pth"), net_d, optim_d)
-  _, _, _, epoch_str = utils.load_checkpoint(utils.latest_checkpoint_path(hps.model_dir, "G_*.pth"), net_g, None)
-  _, _, _, epoch_str = utils.load_checkpoint(utils.latest_checkpoint_path(hps.model_dir, "D_*.pth"), net_d, None)
+  # =================================================================
+  # [關鍵修正 Step 1]: 智慧歸零 (Smart Zero-Init)
+  # =================================================================
+  if rank == 0:
+      print("[INFO] 正在初始化多語者層為 0，防止雜訊爆炸...")
+  for name, module in net_g.named_modules():
+      if "cond" in name or "emb_g" in name:
+          if hasattr(module, 'weight') and module.weight is not None:
+              init.constant_(module.weight, 0.0)
+          if hasattr(module, 'bias') and module.bias is not None:
+              init.constant_(module.bias, 0.0)
 
-  # optim_d = None
+  # =================================================================
+  # [關鍵修正 Step 2]: 安全載入權重 (跳過 Optimizer)
+  # =================================================================
+  current_epoch = 0 # 預設值
+  try:
+      checkpoint_path = utils.latest_checkpoint_path(hps.model_dir, "G_*.pth")
+      
+      if checkpoint_path is None:
+          print("[WARNING] 在 Log 資料夾沒找到 G_*.pth，將嘗試載入預訓練模型...")
+          # 這裡您可以手動指定 fallback 路徑，或者確保 -m 資料夾有檔案
+      
+      if checkpoint_path:
+          if rank == 0:
+              print(f"[INFO] 載入模型: {checkpoint_path}")
+          
+          # [重點修正]
+          # 1. 傳入 None 給 optimizer，避免 'parameter group mismatch' 錯誤
+          # 2. 正確解包回傳值：utils.load_checkpoint 回傳 (model, optimizer, learning_rate, iteration)
+          _, _, _, loaded_iteration = utils.load_checkpoint(checkpoint_path, net_g, None)
+          
+          # 恢復全域步數
+          global_step = loaded_iteration
+          
+          # 推算當前 Epoch (為了讓 Scheduler 接上)
+          steps_per_epoch = len(train_loader)
+          current_epoch = global_step // steps_per_epoch
+
+          if rank == 0:
+              print(f"[INFO] 成功載入權重！(捨棄舊優化器狀態)")
+              print(f"[INFO] 目前步數: {global_step}, 推算 Epoch: {current_epoch}")
+
+          # 載入 Discriminator (同樣跳過 optimizer)
+          d_path = checkpoint_path.replace("G_", "D_")
+          if os.path.exists(d_path):
+              utils.load_checkpoint(d_path, net_d, None)
+  except Exception as e:
+      print(f"[ERROR] 載入失敗: {e}")
+      raise e
+
+  # 設定凍結層
+  for name, param in net_g.named_parameters():
+      param.requires_grad = True
+      if 'enc_p' in name or 'enc_q' in name:
+          param.requires_grad = False
+  
+  if rank == 0:
+      print("[INFO] 已凍結 enc_p 與 enc_q，開始微調 Decoder...")
+
   net_g = DDP(net_g, device_ids=[rank])
   net_d = DDP(net_d, device_ids=[rank])
 
-  scheduler_g = torch.optim.lr_scheduler.ExponentialLR(optim_g, gamma=hps.train.lr_decay)
-  scheduler_d = torch.optim.lr_scheduler.ExponentialLR(optim_d, gamma=hps.train.lr_decay)
+  # =================================================================
+  # [關鍵修正 Step 3]: 正確初始化 Scheduler (防止學習率休克)
+  # 使用 last_epoch 參數，告訴 scheduler 我們不是從 0 開始
+  # =================================================================
+  # 注意：last_epoch 預設是 -1，設為 current_epoch - 1 代表我們已經完成了這些 epoch
+  scheduler_g = torch.optim.lr_scheduler.ExponentialLR(optim_g, gamma=hps.train.lr_decay, last_epoch=current_epoch - 1)
+  scheduler_d = torch.optim.lr_scheduler.ExponentialLR(optim_d, gamma=hps.train.lr_decay, last_epoch=current_epoch - 1)
 
   scaler = GradScaler(enabled=hps.train.fp16_run)
 
-  # change epochs
-  if epoch_str > hps.max_epochs:
-    hps.train.epochs = epoch_str + hps.max_epochs
+  # 計算剩餘 Epoch
+  total_epochs = hps.train.epochs + current_epoch # 或者是固定總數，視您的需求
+  # 這裡保留原邏輯：如果是 finetune，通常是 "再練 n 個 epoch" 或是 "練到第 n 個 epoch"
+  # 假設 config 裡的 epochs 是總目標 (例如 10000)
+  
+  if rank == 0:
+      print(f"[INFO] 訓練將從 Epoch {current_epoch + 1} 開始，目標 Epoch {hps.train.epochs}")
 
-  # if input epochs is much larger than max_epochs, change max_epochs
-    
-  if hps.train.epochs <= hps.max_epochs:
-    hps.train.epochs = hps.max_epochs + epoch_str
-
-  # change eval interval
   hps.train.eval_interval = 200
   
-  for epoch in range(epoch_str, hps.train.epochs + 1):
+  for epoch in range(current_epoch + 1, hps.train.epochs + 1):
     if rank==0:
       train_and_evaluate(rank, epoch, hps, [net_g, net_d], [optim_g, optim_d], [scheduler_g, scheduler_d], scaler, [train_loader, eval_loader], logger, [writer, writer_eval])
     else:
       train_and_evaluate(rank, epoch, hps, [net_g, net_d], [optim_g, optim_d], [scheduler_g, scheduler_d], scaler, [train_loader, None], None, None)
+    
+    # Scheduler step 通常在 epoch 結束後
     scheduler_g.step()
     scheduler_d.step()
 
